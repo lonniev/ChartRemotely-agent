@@ -210,6 +210,28 @@ def test_an_existing_npub_is_proven_by_dm_and_no_key_is_asked_for():
     assert not any("nsec" in q.lower() for q in asked)
 
 
+def test_setup_shows_the_courier_link_and_copies_it(monkeypatch):
+    shown = []
+    monkeypatch.setattr(setup.courierlink, "announce", lambda url: shown.append(url))
+    url = "https://courier.tollbooth-dpyc.com/#v=1&nonce=seven-amber-door&exp=1800003600"
+    client = StubClient({"chart_request_npub_proof": {"nonce": "seven-amber-door", "courier_url": url},
+                         "chart_receive_npub_proof": {"success": True, "nonce": "seven-amber-door"}})
+    said = []
+    setup.prove_by_dm(client, NPUB, lambda q: "", said.append)
+    assert shown == [url]
+    assert any(url in s for s in said), "the human can read the link in the terminal"
+
+
+def test_setup_without_a_courier_link_says_nothing_about_one(monkeypatch):
+    shown = []
+    monkeypatch.setattr(setup.courierlink, "announce", lambda url: shown.append(url))
+    client = StubClient({"chart_request_npub_proof": {"nonce": "x"},
+                         "chart_receive_npub_proof": {"success": True, "nonce": "x"}})
+    said = []
+    setup.prove_by_dm(client, NPUB, lambda q: "", said.append)
+    assert shown == [] and not any("clipboard" in s for s in said)
+
+
 def test_a_dm_that_was_not_answered_stops_setup():
     client = StubClient({"chart_request_npub_proof": {"nonce": "x"},
                          "chart_receive_npub_proof": {"error": "no reply yet"}})
