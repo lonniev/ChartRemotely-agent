@@ -35,7 +35,7 @@ import tempfile
 from collections.abc import Callable
 from pathlib import Path
 
-from . import config, holder, mcpclient, relay
+from . import config, courierlink, holder, mcpclient, relay
 from .terminal import Terminal, wants_color
 
 OPERATOR_URL = "https://chartremotely-mcp.fastmcp.app"
@@ -67,6 +67,11 @@ def prove_by_dm(client: mcpclient.Client, npub: str, ask: Ask, say: Say) -> None
         raise SetupError(sent.get("error") or "the operator did not send a proof request")
     say(f"A Nostr DM is on its way to {npub[:12]}…")
     say(f"Its confirmation code is: {phrase}")
+    url = sent.get("courier_url")
+    if url:
+        courierlink.announce(url)
+        say("Or open this link, which is now on your clipboard, to answer in your browser:")
+        say(f"  {url}")
     say("Reply to it from your Nostr client only if the codes match. In the reply you")
     say("may set cache_duration (30 days, or unlimited) so voice keeps working that")
     say("long; left alone, the sign-in lasts 2 hours.")

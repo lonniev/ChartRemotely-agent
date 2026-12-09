@@ -28,7 +28,7 @@ import threading
 import time
 from collections.abc import Callable
 
-from . import config, holder, keystore, mcpclient, recent, requestlog
+from . import config, courierlink, holder, keystore, mcpclient, recent, requestlog
 
 ERR = "ERR "
 #: How long a spoken reply waits for an early refusal before handing off.
@@ -44,8 +44,12 @@ PROOF_CODES = frozenset({"proof_missing", "proof_required", "proof_refresh_neede
 EXPIRED = ERR + "Your ChartRemotely sign-in expired. Answer the DM on your phone to renew."
 REASON = "Your Mac's ChartRemotely voice control needs you to sign in again."
 #: Seconds between looks for the owner's reply: quick at first, then patient;
-#: about half an hour in all, then the renewal gives up until the next command.
-RENEW_DELAYS = (15.0,) * 4 + (30.0,) * 6 + (60.0,) * 25
+#: an hour in all (it was about half an hour), matching the hour a courier
+#: request and its link stay answerable, then the renewal gives up until the
+#: next command. A link that expires sooner is replaced by a fresh request.
+RENEW_DELAYS = (15.0,) * 4 + (30.0,) * 6 + (60.0,) * 56
+#: Fresh requests one renewal may open when the link it holds has expired.
+MAX_REISSUES = 3
 #: The one receive answer that means "not yet" rather than "stop".
 NOT_YET = "courier_not_found"
 
@@ -169,15 +173,47 @@ def renew(base: str, npub: str, sleep: Callable[[float], None] = time.sleep) -> 
     return True
 
 
-def _renew(base: str, npub: str, sleep: Callable[[float], None]) -> None:
+def _request_proof(base: str, npub: str) -> tuple[str, float | None] | None:
+    """Open a proof request and show its courier link. ``(phrase, link expiry)``,
+    or None when no request was sent."""
+    sent = _call(base, npub, "chart_request_npub_proof", {"patron_npub": npub, "reason": REASON})
+    phrase = sent.get("nonce")
+    if not phrase:
+        requestlog.outcome("serve", "renew", "", refusal(sent) or "no proof request was sent")
+        return None
+    url = sent.get("courier_url")
+    if not url:
+        return phrase, None
+    courierlink.announce(url)
+    return phrase, courierlink.expires_at(url)
+
+
+def _renew(
+    base: str, npub: str, sleep: Callable[[float], None],
+    now: Callable[[], float] = time.time,
+) -> None:
     try:
-        sent = _call(base, npub, "chart_request_npub_proof", {"patron_npub": npub, "reason": REASON})
-        phrase = sent.get("nonce")
-        if not phrase:
-            requestlog.outcome("serve", "renew", "", refusal(sent) or "no proof request was sent")
+        sent = _request_proof(base, npub)
+        if sent is None:
             return
-        for delay in RENEW_DELAYS:
+        phrase, expires = sent
+        reissues = 0
+        delays = iter(RENEW_DELAYS)
+        while True:
+            delay = next(delays, None)
+            if delay is None:
+                requestlog.outcome("serve", "renew", "", "the DM was not answered in time")
+                return
             sleep(delay)
+            if expires is not None and now() >= expires and reissues < MAX_REISSUES:
+                # The link (and the request DM behind it) has expired: polling it
+                # again cannot succeed. Open a fresh request instead.
+                sent = _request_proof(base, npub)
+                if sent is None:
+                    return
+                phrase, expires = sent
+                reissues += 1
+                continue
             got = _call(base, npub, "chart_receive_npub_proof", {"patron_npub": npub, "nonce": phrase})
             if got.get("success") is not False and not got.get("error"):
                 # Proven into this Mac's connection; nothing to keep here.
@@ -186,7 +222,6 @@ def _renew(base: str, npub: str, sleep: Callable[[float], None]) -> None:
             if got.get("error_code") not in (NOT_YET, None):
                 requestlog.outcome("serve", "renew", "", refusal(got))
                 return
-        requestlog.outcome("serve", "renew", "", "the DM was not answered in time")
     except Exception as exc:  # noqa: BLE001 - renewal must never take the listener down
         requestlog.outcome("serve", "renew", "", f"renewal failed: {type(exc).__name__}")
     finally:
