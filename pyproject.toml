@@ -24,9 +24,11 @@ macos = [
   "mlx-whisper>=0.4.3; sys_platform == 'darwin' and platform_machine == 'arm64'",
 ]
 # `chartremotely setup` makes and proves Nostr identities. The key and proof
-# code is the tollbooth-dpyc SDK's own, never rewritten here.
+# code is the tollbooth-dpyc SDK's own, never rewritten here. The relay's
+# wake subscriber uses the same extra: pynostr for Schnorr checks and
+# websocket-client (pulled by tollbooth-dpyc[nostr]) for the relay sockets.
 setup = ["tollbooth-dpyc[nostr]==0.140.0"]
-dev = ["pytest>=8", "ruff>=0.6"]
+dev = ["pytest>=8", "ruff>=0.6", "pynostr==0.7.0", "websocket-client>=1.8"]
 
 [project.urls]
 Repository = "https://github.com/lonniev/ChartRemotely-agent"
