@@ -270,8 +270,10 @@ source = { editable = "." }
 
 [package.optional-dependencies]
 dev = [
+    { name = "pynostr" },
     { name = "pytest" },
     { name = "ruff" },
+    { name = "websocket-client" },
 ]
 macos = [
     { name = "mlx-whisper", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'" },
@@ -287,6 +289,7 @@ setup = [
 [package.metadata]
 requires-dist = [
     { name = "mlx-whisper", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'macos'", specifier = ">=0.4.3" },
+    { name = "pynostr", marker = "extra == 'dev'", specifier = "==0.7.0" },
     { name = "pyobjc-framework-applicationservices", marker = "extra == 'macos'", specifier = ">=10" },
     { name = "pyobjc-framework-cocoa", marker = "extra == 'macos'", specifier = ">=10" },
     { name = "pyobjc-framework-quartz", marker = "extra == 'macos'", specifier = ">=10" },
@@ -294,6 +297,7 @@ requires-dist = [
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.6" },
     { name = "tollbooth-dpyc", extras = ["nostr"], marker = "extra == 'setup'", specifier = "==0.140.0" },
+    { name = "websocket-client", marker = "extra == 'dev'", specifier = ">=1.8" },
 ]
 provides-extras = ["macos", "setup", "dev"]
 

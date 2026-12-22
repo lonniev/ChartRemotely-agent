@@ -76,17 +76,19 @@ chartremotely setup                         pair this Mac and make its voice Sho
 chartremotely permissions                   report Accessibility and Screen Recording
 chartremotely serve                         run the local listener
 chartremotely pair                          adopt this display to an operator
-chartremotely relay                         hold a connection open for the operator
+chartremotely relay                         wait for the operator's wake ping, then poll
 chartremotely doctor                        check everything the agent needs
 chartremotely token                         print the local listener's access token
 ```
 
 `serve` and `relay` are two different transports and most setups want both.
 `serve` listens on the local network, which is what an Apple Shortcut on the
-same tailnet talks to. `relay` dials *out* to the operator and holds the
-connection open, which is the only way a command from the other side of the
+same tailnet talks to. `relay` dials *out* to the operator: it keeps a Nostr
+subscription open and, when a signed wake ping arrives, polls once for the
+waiting command. That is the only way a command from the other side of the
 world reaches this machine - no inbound port, no router to open, no
-certificate to keep alive. Pairing alone does not start it: a display that is
+certificate to keep alive. An older operator that still holds the poll
+keeps working. Pairing alone does not start it: a display that is
 paired but has no `relay` running reports `connected: false` and silently
 ignores everything sent to it.
 
