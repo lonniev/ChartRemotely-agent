@@ -262,6 +262,162 @@ def test_reconnect_is_signalled_after_a_drop(operator_key):
     sub.close()
 
 
+# -- relay error logs ---------------------------------------------------------
+
+HTML_503 = (
+    "<!DOCTYPE html>\n<html>\n<head><title>503 Service Temporarily Unavailable"
+    "</title></head>\n<body>\n<center><h1>503 Service Temporarily Unavailable"
+    "</h1></center>\n<hr><center>nginx</center>\n</body>\n</html>\n"
+)
+
+
+def _handshake_503():
+    from websocket import WebSocketBadStatusException
+    message = (
+        "Handshake status 503 Service Unavailable -+-+- "
+        "{'content-type': 'text/html'} -+-+- " + HTML_503
+    )
+    return WebSocketBadStatusException(
+        message, 503, "Service Unavailable",
+        {"content-type": "text/html"}, HTML_503.encode(),
+    )
+
+
+def _wake_spec(operator_key, relays=None):
+    pubkey = operator_key.public_key.hex()
+    return wake.parse_wake({
+        "operator_pubkey": pubkey,
+        "relays": relays or ["ws://relay.test"],
+        "filter": {"kinds": [24101], "authors": [pubkey], "#d": [AGENT]},
+    }, AGENT)
+
+
+def test_a_handshake_html_body_is_one_short_status_line():
+    detail = wake.format_relay_error(_handshake_503())
+    assert detail == "HTTP 503 Service Unavailable"
+    assert "\n" not in detail
+    assert "<" not in detail
+    assert "html" not in detail.lower()
+    assert len(detail) <= wake.ERROR_DETAIL_MAX
+
+
+def test_an_html_error_string_is_stripped_and_kept_on_one_line():
+    detail = wake.format_relay_error(RuntimeError(
+        "Handshake failed\n" + HTML_503 + "upstream timed out"
+    ))
+    assert "\n" not in detail
+    assert "<" not in detail
+    assert "DOCTYPE" not in detail
+    assert "Handshake failed" in detail
+    assert "upstream timed out" in detail
+    assert len(detail) <= wake.ERROR_DETAIL_MAX
+
+
+def test_a_long_relay_error_is_capped():
+    detail = wake.format_relay_error(RuntimeError("relay said " + ("x" * 400)))
+    assert len(detail) <= wake.ERROR_DETAIL_MAX
+    assert detail.endswith("...")
+    assert "\n" not in detail
+
+
+def test_a_failing_relay_logs_the_html_handshake_as_one_line(monkeypatch, operator_key):
+    logs: list[str] = []
+    monkeypatch.setattr(wake, "_log", logs.append)
+    monkeypatch.setattr(wake, "RECONNECT_BACKOFF_START", 0.05)
+    monkeypatch.setattr(wake, "RECONNECT_BACKOFF_MAX", 0.05)
+
+    def connect(url):
+        raise _handshake_503()
+
+    sub = wake.WakeSubscriber(AGENT, connect=connect)
+    sub.configure(_wake_spec(operator_key))
+    deadline = time.time() + 2
+    while not any("disconnected" in line for line in logs) and time.time() < deadline:
+        time.sleep(0.01)
+    sub.close()
+    drops = [line for line in logs if "disconnected" in line]
+    assert drops, "the handshake failure was never logged"
+    line = drops[0]
+    assert line == "ws://relay.test disconnected (HTTP 503 Service Unavailable)"
+    assert "\n" not in line
+    assert "<html" not in line.lower()
+    assert "DOCTYPE" not in line
+
+
+def test_repeated_handshake_failures_do_not_spam_the_log(monkeypatch, operator_key):
+    logs: list[str] = []
+    attempts = {"n": 0}
+    monkeypatch.setattr(wake, "_log", logs.append)
+    monkeypatch.setattr(wake, "RECONNECT_BACKOFF_START", 0.02)
+    monkeypatch.setattr(wake, "RECONNECT_BACKOFF_MAX", 0.02)
+    monkeypatch.setattr(wake, "DISCONNECT_LOG_SECONDS", 60.0)
+
+    def connect(url):
+        attempts["n"] += 1
+        raise _handshake_503()
+
+    sub = wake.WakeSubscriber(AGENT, connect=connect)
+    sub.configure(_wake_spec(operator_key))
+    deadline = time.time() + 2
+    while attempts["n"] < 5 and time.time() < deadline:
+        time.sleep(0.01)
+    sub.close()
+    drops = [line for line in logs if "disconnected" in line]
+    assert attempts["n"] >= 5
+    assert len(drops) == 1
+    assert drops[0] == "ws://relay.test disconnected (HTTP 503 Service Unavailable)"
+
+
+def test_a_changed_disconnect_reason_is_logged_at_once(monkeypatch, operator_key):
+    logs: list[str] = []
+    attempts = {"n": 0}
+    monkeypatch.setattr(wake, "_log", logs.append)
+    monkeypatch.setattr(wake, "RECONNECT_BACKOFF_START", 0.02)
+    monkeypatch.setattr(wake, "RECONNECT_BACKOFF_MAX", 0.02)
+    monkeypatch.setattr(wake, "DISCONNECT_LOG_SECONDS", 60.0)
+
+    def connect(url):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise _handshake_503()
+        raise ConnectionError("relay closed")
+
+    sub = wake.WakeSubscriber(AGENT, connect=connect)
+    sub.configure(_wake_spec(operator_key))
+    deadline = time.time() + 2
+    while attempts["n"] < 3 and time.time() < deadline:
+        time.sleep(0.01)
+    sub.close()
+    drops = [line for line in logs if "disconnected" in line]
+    assert drops[0] == "ws://relay.test disconnected (HTTP 503 Service Unavailable)"
+    assert "ws://relay.test disconnected (relay closed)" in drops
+    assert all("\n" not in line and "<" not in line for line in drops)
+
+
+def test_the_same_disconnect_is_logged_again_after_the_throttle(monkeypatch, operator_key):
+    logs: list[str] = []
+    attempts = {"n": 0}
+    monkeypatch.setattr(wake, "_log", logs.append)
+    monkeypatch.setattr(wake, "RECONNECT_BACKOFF_START", 0.02)
+    monkeypatch.setattr(wake, "RECONNECT_BACKOFF_MAX", 0.02)
+    monkeypatch.setattr(wake, "DISCONNECT_LOG_SECONDS", 0.08)
+
+    def connect(url):
+        attempts["n"] += 1
+        raise _handshake_503()
+
+    sub = wake.WakeSubscriber(AGENT, connect=connect)
+    sub.configure(_wake_spec(operator_key))
+    deadline = time.time() + 2
+    while (len([line for line in logs if "disconnected" in line]) < 2
+           and time.time() < deadline):
+        time.sleep(0.01)
+    sub.close()
+    drops = [line for line in logs if "disconnected" in line]
+    assert len(drops) >= 2
+    assert attempts["n"] > len(drops)
+
+
 # -- relay loop ---------------------------------------------------------------
 
 class WakeOperator(BaseHTTPRequestHandler):
