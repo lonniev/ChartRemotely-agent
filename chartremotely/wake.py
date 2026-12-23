@@ -16,6 +16,7 @@ stays importable on CI, where those extras are not installed.
 from __future__ import annotations
 
 import json
+import re
 import sys
 import threading
 import time
@@ -36,14 +37,51 @@ MAX_AGE_SECONDS = 120
 DEFAULT_FALLBACK_POLL_SECONDS = 360.0
 #: How many recent event ids to remember so two relays do not wake twice.
 DEDUP_LIMIT = 256
+RECONNECT_BACKOFF_START = 1.0
 RECONNECT_BACKOFF_MAX = 60.0
 RECV_TIMEOUT = 1.0
 CONNECT_TIMEOUT = 10.0
 SUBSCRIPTION_ID = "chartremotely-wake"
+#: Handshake bodies (an HTML 502/503 page) must never land in the relay log.
+ERROR_DETAIL_MAX = 140
+#: Repeat the same disconnect for a failing relay at most this often.
+DISCONNECT_LOG_SECONDS = 60.0
+
+_HTML_TAG = re.compile(r"<[^>]*>")
+_WHITESPACE = re.compile(r"\s+")
 
 
 def _log(message: str) -> None:
     print(f"wake: {message}", file=sys.stderr, flush=True)
+
+
+def _one_line(text: str) -> str:
+    """Strip tags and collapse whitespace so a log line stays one line."""
+    return _WHITESPACE.sub(" ", _HTML_TAG.sub(" ", text)).strip()
+
+
+def _cap(text: str, limit: int = ERROR_DETAIL_MAX) -> str:
+    if len(text) <= limit:
+        return text
+    if limit <= 3:
+        return text[:limit]
+    return text[: limit - 3] + "..."
+
+
+def format_relay_error(exc: BaseException) -> str:
+    """A handshake or drop, as one short line: status and reason, never a body.
+
+    websocket-client puts the HTTP status, headers, and response body into
+    ``str(exc)``. A relay that answers 503 with an HTML page would otherwise
+    dump that page into the Mac mini log.
+    """
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int):
+        reason = _one_line(str(getattr(exc, "status_message", None) or ""))
+        detail = f"HTTP {status}" + (f" {reason}" if reason else "")
+        return _cap(detail)
+    text = _one_line(str(exc) or type(exc).__name__)
+    return _cap(text or type(exc).__name__)
 
 
 def parse_wake(raw: object, agent_id: str) -> dict[str, Any] | None:
@@ -172,6 +210,7 @@ class WakeSubscriber:
         self._live: set[str] = set()
         self._seen_live: set[str] = set()
         self._seen_ids: OrderedDict[str, None] = OrderedDict()
+        self._drop_logs: dict[str, tuple[float, str]] = {}
         self._generation = 0
 
     def configure(self, spec: dict[str, Any] | None) -> None:
@@ -285,8 +324,24 @@ class WakeSubscriber:
             return
         self._wake.set()
 
+    def _log_disconnect(self, url: str, exc: BaseException) -> None:
+        """Log a drop once, then at most every ``DISCONNECT_LOG_SECONDS``.
+
+        A changed reason (503 becoming a timeout) still logs at once.
+        """
+        detail = format_relay_error(exc)
+        now = time.monotonic()
+        with self._lock:
+            last = self._drop_logs.get(url)
+            if last is not None:
+                last_at, last_detail = last
+                if last_detail == detail and now - last_at < DISCONNECT_LOG_SECONDS:
+                    return
+            self._drop_logs[url] = (now, detail)
+        _log(f"{url} disconnected ({detail})")
+
     def _run_relay(self, url: str, generation: int) -> None:
-        backoff = 1.0
+        backoff = RECONNECT_BACKOFF_START
         while not self._stop.is_set():
             with self._lock:
                 if generation != self._generation or self._spec is None:
@@ -303,7 +358,9 @@ class WakeSubscriber:
                 req = json.dumps(["REQ", SUBSCRIPTION_ID, spec["filter"]])
                 sock.send(req)
                 self._mark_live(url, True, generation)
-                backoff = 1.0
+                backoff = RECONNECT_BACKOFF_START
+                with self._lock:
+                    self._drop_logs.pop(url, None)
                 _log(f"subscribed {url}")
                 sock.settimeout(RECV_TIMEOUT)
                 while not self._stop.is_set():
@@ -323,7 +380,7 @@ class WakeSubscriber:
                     self._handle_message(raw, spec)
             except Exception as exc:  # noqa: BLE001 — a drop is retried, never fatal
                 if not self._stop.is_set():
-                    _log(f"{url} disconnected ({exc})")
+                    self._log_disconnect(url, exc)
             finally:
                 self._mark_live(url, False, generation)
                 with self._lock:
