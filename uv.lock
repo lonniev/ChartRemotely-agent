@@ -296,7 +296,7 @@ requires-dist = [
     { name = "pyobjc-framework-security", marker = "extra == 'macos'", specifier = ">=10" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.6" },
-    { name = "tollbooth-dpyc", extras = ["nostr"], marker = "extra == 'setup'", specifier = "==0.144.0" },
+    { name = "tollbooth-dpyc", extras = ["nostr"], marker = "extra == 'setup'", specifier = "==0.146.0" },
     { name = "websocket-client", marker = "extra == 'dev'", specifier = ">=1.8" },
 ]
 provides-extras = ["macos", "setup", "dev"]
@@ -1222,7 +1222,7 @@ sdist = { url = "https://files.pythonhosted.org/packages/bb/89/6df40b0c5fd9a1c30
 
 [[package]]
 name = "tollbooth-dpyc"
-version = "0.144.0"
+version = "0.146.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "coincurve" },
@@ -1230,9 +1230,9 @@ dependencies = [
     { name = "httpx" },
     { name = "pynostr" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/1d/c1/fb0851857eb794b3203110a4763fb896583b99c0b925824e6b91f97ede7b/tollbooth_dpyc-0.144.0.tar.gz", hash = "sha256:c390426a2a80bfd66dde94877a3e763e78c01e4f65f7d2bf8ad35c00df555de6", size = 3157096, upload-time = "2026-12-25T02:24:16.119Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/27/68/bc88a5e35e56432cd6dbbe604122b1ff760778f46e2e569307998a722dcd/tollbooth_dpyc-0.146.0.tar.gz", hash = "sha256:e4ffe2bf1d25d3722abe94a591907a376905199bc2849ca60e5eab9a76a98486", size = 3169992, upload-time = "2026-12-25T23:24:30.618Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/96/2f/dbf231ced6072f1a525e1bdf3c9169b7a0090e7fbdbc770ea4ccc4f639aa/tollbooth_dpyc-0.144.0-py3-none-any.whl", hash = "sha256:7049f10d087ed494b72c58c136239d5411b9511882bfb9478976af88820bd70e", size = 591061, upload-time = "2026-12-25T02:24:14.252Z" },
+    { url = "https://files.pythonhosted.org/packages/36/be/5f1fba60a482a954b642b98e122660337ae9811f3af727d0b1e7d3b02ae3/tollbooth_dpyc-0.146.0-py3-none-any.whl", hash = "sha256:9edd50cafe365fa97b8c1075824716db93d29f74d34399c4329a716dab9bf1f5", size = 597826, upload-time = "2026-12-25T23:24:28.869Z" },
 ]
 
 [package.optional-dependencies]
