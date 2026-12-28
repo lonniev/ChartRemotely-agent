@@ -392,6 +392,11 @@ def _wait_until(predicate, timeout=3.0):
     raise AssertionError("condition not reached in time")
 
 
+def _wait_for_drain(expected_polls: int, timeout=6.0):
+    """Wait until the wake drain has issued its terminating empty poll."""
+    _wait_until(lambda: len(WakeOperator.polls) >= expected_polls, timeout=timeout)
+
+
 def test_the_listener_reqs_kind_30078_for_this_agent(paired, local_relay, operator_key):
     stop, thread = _start_relay_loop()
     try:
@@ -420,8 +425,9 @@ def test_a_kind_30078_wake_polls_and_drains_commands(paired, monkeypatch, local_
         ])
         local_relay.publish(_wake_event(operator_key, payload={"reason": "queued"}))
         _wait_until(lambda: len(WakeOperator.results) == 2)
+        # wake poll, drain poll, empty poll — the result lands before the empty poll
+        _wait_for_drain(3)
         assert [r["id"] for r in WakeOperator.results] == ["r1", "r2"]
-        # wake poll, drain poll, empty poll
         assert len(WakeOperator.polls) >= 3
     finally:
         stop.set()
@@ -446,9 +452,11 @@ def test_reconnect_without_a_new_wake_does_not_poll(paired, local_relay, operato
         local_relay.store(_wake_event(operator_key))
         local_relay.drop_clients()
         _wait_until(lambda: len(local_relay.reqs) >= 2, timeout=6.0)
-        time.sleep(0.4)
         # The stored event is re-read on reconnect. The first delivery may
-        # wake once; a second reconnect of that same event must not poll again.
+        # wake once; if it does, wait for that drain's terminating empty poll.
+        if WakeOperator.polls:
+            _wait_for_drain(1)
+        time.sleep(0.4)
         polls_after_first = len(WakeOperator.polls)
         local_relay.drop_clients()
         _wait_until(lambda: len(local_relay.reqs) >= 3, timeout=6.0)
@@ -470,6 +478,8 @@ def test_reconnect_with_a_missed_wake_polls_once(paired, monkeypatch, local_rela
         WakeOperator.commands.append({"id": "r1", "command": "read"})
         local_relay.store(_wake_event(operator_key, payload="caught-up"))
         _wait_until(lambda: WakeOperator.results, timeout=6.0)
+        # Result r1 is posted before the drain's terminating empty poll.
+        _wait_for_drain(2)
         assert [r["id"] for r in WakeOperator.results] == ["r1"]
         polls = len(WakeOperator.polls)
         time.sleep(0.3)
@@ -486,7 +496,7 @@ def test_a_duplicate_wake_does_not_poll_twice(paired, monkeypatch, local_relay, 
         _wait_until(lambda: bool(local_relay.reqs))
         event = _wake_event(operator_key)
         local_relay.publish(event)
-        _wait_until(lambda: len(WakeOperator.polls) >= 1)
+        _wait_for_drain(1)
         polls = len(WakeOperator.polls)
         local_relay.publish(event)
         time.sleep(0.4)
@@ -505,7 +515,7 @@ def test_an_expired_wake_does_not_poll(paired, local_relay, operator_key):
         time.sleep(0.4)
         assert WakeOperator.polls == []
         local_relay.publish(_wake_event(operator_key, payload="ok"))
-        _wait_until(lambda: len(WakeOperator.polls) >= 1)
+        _wait_for_drain(1)
     finally:
         stop.set()
         thread.join(timeout=3)
