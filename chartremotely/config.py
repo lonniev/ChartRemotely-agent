@@ -34,6 +34,10 @@ DEFAULTS: dict = {
     "operator_url": None,
     "agent_id": None,
     "agent_secret": None,
+    # The operator key and relays the wake listener verifies against.
+    # Collect and poll refresh them; a restart can subscribe without polling.
+    "operator_pubkey": None,
+    "wake_relays": None,
     # Whose display this is: the npub voice commands are billed to. Its
     # sign-in (this Mac's connection tokens) lives in the login Keychain, never here.
     "owner_npub": None,

@@ -6,18 +6,19 @@ firewall rules, and nothing on the patron's network becomes reachable.
 That single choice is why pairing is safe to offer to someone who is not a
 network engineer.
 
-Idle, the agent does not hold ``POST /agent/poll`` open. Once the operator
-returns a ``wake`` object, this loop keeps a Nostr subscription open and
-polls when a verified ping arrives, on relay reconnect, or on the slow
-fallback. An older operator that still holds the poll, or that omits
-``wake``, keeps working: a fast empty answer is paused, a held one is not.
+Idle, the agent does not call ``POST /agent/poll``. It keeps a
+``WakeListener`` subscription open and polls only when a verified
+kind-30078 wake arrives, then drains every queued command and returns to
+the WebSocket. There is no fallback poll and no reconnect poll: the
+listener already re-reads the stored event on reconnect and fires only
+for a new, unexpired wake.
 
-The HTTP wire is stdlib. Wake verification and the relay sockets reuse the
-Nostr libraries ``setup`` already installs (``pynostr``, ``websocket-client``).
+The HTTP wire is stdlib. The wake subscription is ``tollbooth.wake``.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import threading
 import time
@@ -27,21 +28,11 @@ import urllib.request
 from . import config, requestlog, wake
 from .answer import Answer
 
-#: Poll window. An older operator holds a request open for slightly less
-#: than this, so a timeout here means the network dropped it, not that the
-#: operator is idle. A wake-capable operator answers at once.
+#: Poll window. A wake-capable operator answers at once; this is the
+#: network timeout, not an idle hold.
 POLL_TIMEOUT = 35.0
 CLAIM_INTERVAL = 3.0
 BACKOFF_MAX = 60.0
-#: A poll that returns this fast with no command and no ``wake`` is an
-#: immediate empty answer, not the old 25-second hold.
-HOLD_SECONDS = 2.0
-#: Pause after a fast empty poll when the server sent no ``wake`` object.
-QUICK_EMPTY_PAUSE = 3.0
-#: Poll interval while a wake-capable agent has no live relay.
-RELAY_DOWN_POLL = 18.0
-#: How long to wait for the first relay socket after learning ``wake``.
-CONNECT_WAIT = 2.0
 
 
 class PairingError(RuntimeError):
@@ -79,6 +70,21 @@ def open_code(base: str) -> tuple[str, float]:
     return code, float(opened.get("expires_in") or 900)
 
 
+def _identity_from_claim(base: str, claimed: dict) -> dict:
+    """Keep the identity collect earned, plus any wake hint it carried."""
+    changes: dict = {
+        "operator_url": base,
+        "agent_id": claimed["agent_id"],
+        "agent_secret": claimed["secret"],
+    }
+    spec = wake.parse_wake(claimed.get("wake"), claimed["agent_id"])
+    if spec and spec.get("operator_pubkey"):
+        changes["operator_pubkey"] = spec["operator_pubkey"]
+        if spec.get("relays"):
+            changes["wake_relays"] = list(spec["relays"])
+    return config.update(**changes)
+
+
 def collect(base: str, code: str, expires_in: float) -> dict:
     """Wait until someone adopts the code, then keep the identity it earns."""
     deadline = time.time() + expires_in
@@ -93,9 +99,7 @@ def collect(base: str, code: str, expires_in: float) -> dict:
             # is always safe.
             continue
         if claimed.get("paired"):
-            return config.update(operator_url=base,
-                                 agent_id=claimed["agent_id"],
-                                 agent_secret=claimed["secret"])
+            return _identity_from_claim(base, claimed)
     raise PairingError("the pairing code expired before anyone claimed it")
 
 
@@ -120,23 +124,6 @@ def pair(operator_url: str | None = None, on_code=print) -> dict:
     return collect(base, code, expires_in)
 
 
-def idle_wait(*, spec: dict | None, poll_elapsed: float,
-              relays_connected: bool) -> tuple[str, float]:
-    """How the loop waits after an empty poll.
-
-    Returns ``("listen", fallback)`` when a live relay subscription should
-    carry the idle, or ``("sleep", seconds)`` otherwise.
-    """
-    if spec is not None:
-        fallback = float(spec.get("fallback_poll_seconds") or wake.DEFAULT_FALLBACK_POLL_SECONDS)
-        if relays_connected and wake.can_subscribe(spec):
-            return "listen", fallback
-        return "sleep", RELAY_DOWN_POLL
-    if poll_elapsed < HOLD_SECONDS:
-        return "sleep", QUICK_EMPTY_PAUSE
-    return "sleep", 0.0
-
-
 def _handle_command(base: str, credentials: dict, envelope: dict) -> None:
     command = str(envelope["command"])
     result = execute(command)
@@ -153,9 +140,134 @@ def _handle_command(base: str, credentials: dict, envelope: dict) -> None:
     push.after_reply(command, reply, result.symbol, result.scale)
 
 
+def _poll(base: str, credentials: dict) -> dict:
+    return _post(f"{base}/agent/poll", credentials, timeout=POLL_TIMEOUT)
+
+
+def _apply_wake(envelope: dict, agent_id: str) -> dict | None:
+    incoming = wake.parse_wake(envelope.get("wake"), agent_id)
+    if incoming is not None:
+        wake.remember(incoming)
+    return incoming
+
+
+def _drain(base: str, credentials: dict, agent_id: str,
+           halt: threading.Event, first: dict | None = None) -> dict | None:
+    """Poll until the queue is empty. Returns the last wake hint, if any."""
+    spec = None
+    envelope = first
+    backoff = 1.0
+    while not halt.is_set():
+        if envelope is None:
+            try:
+                envelope = _poll(base, credentials)
+                backoff = 1.0
+            except (urllib.error.URLError, TimeoutError, OSError):
+                halt.wait(backoff)
+                backoff = min(backoff * 2, BACKOFF_MAX)
+                continue
+        incoming = _apply_wake(envelope, agent_id)
+        if incoming is not None:
+            spec = incoming
+        if envelope.get("command"):
+            _handle_command(base, credentials, envelope)
+            envelope = None
+            continue
+        return spec
+    return spec
+
+
+def _paired() -> tuple[str, str, str]:
+    cfg = config.load()
+    base = (cfg.get("operator_url") or "").rstrip("/")
+    agent_id, secret = cfg.get("agent_id"), cfg.get("agent_secret")
+    if not (base and agent_id and secret):
+        raise PairingError("this agent is not paired; run: chartremotely pair")
+    return base, agent_id, secret
+
+
+def _run_once(base: str, credentials: dict, agent_id: str) -> None:
+    try:
+        envelope = _poll(base, credentials)
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return
+    _apply_wake(envelope, agent_id)
+    if envelope.get("command"):
+        _handle_command(base, credentials, envelope)
+
+
+async def _until_stop(halt: threading.Event) -> None:
+    while not halt.is_set():
+        await asyncio.sleep(0.05)
+
+
+async def _learn_operator(base: str, credentials: dict, agent_id: str,
+                          halt: threading.Event) -> dict | None:
+    """Subscribe identity from config, or from polls until the operator names its key.
+
+    A paired agent that already stored the key starts listening without
+    calling the operator. An older pairing learns the key once, drains
+    anything that poll returned, and then sleeps on the WebSocket.
+    """
+    spec = wake.stored_spec()
+    if wake.can_subscribe(spec):
+        return spec
+    backoff = 1.0
+    while not halt.is_set():
+        try:
+            envelope = await asyncio.to_thread(_poll, base, credentials)
+            backoff = 1.0
+        except (urllib.error.URLError, TimeoutError, OSError):
+            await asyncio.to_thread(halt.wait, backoff)
+            backoff = min(backoff * 2, BACKOFF_MAX)
+            continue
+        spec = await asyncio.to_thread(_drain, base, credentials, agent_id, halt, envelope)
+        if wake.can_subscribe(spec) or wake.can_subscribe(wake.stored_spec()):
+            return wake.stored_spec() or spec
+        # The operator answered and named no key. Without a signer there is
+        # nothing to subscribe to, and idle polling is gone, so wait.
+        await _until_stop(halt)
+        return None
+    return None
+
+
+async def _listen(base: str, credentials: dict, agent_id: str,
+                  halt: threading.Event) -> None:
+    spec = await _learn_operator(base, credentials, agent_id, halt)
+    if halt.is_set() or not wake.can_subscribe(spec):
+        return
+    assert spec is not None
+
+    loop = asyncio.get_running_loop()
+    woke = asyncio.Event()
+
+    def on_wake(_signal) -> None:
+        loop.call_soon_threadsafe(woke.set)
+
+    listener = wake.make_listener(
+        agent_id, spec["operator_pubkey"], on_wake, spec.get("relays"))
+    await listener.start()
+    stopper = asyncio.create_task(_until_stop(halt))
+    try:
+        while not halt.is_set():
+            waiter = asyncio.create_task(woke.wait())
+            done, pending = await asyncio.wait(
+                {waiter, stopper}, return_when=asyncio.FIRST_COMPLETED)
+            if waiter in pending:
+                waiter.cancel()
+            if halt.is_set() or stopper in done:
+                break
+            if woke.is_set():
+                woke.clear()
+                await asyncio.to_thread(_drain, base, credentials, agent_id, halt)
+    finally:
+        stopper.cancel()
+        await listener.stop()
+
+
 def run(operator_url: str | None = None, once: bool = False,
         stop: threading.Event | None = None) -> None:
-    """Poll for work, execute what arrives, report the result.
+    """Wait for a wake, poll for work, execute what arrives, report the result.
 
     Commands are handed straight to the agent's own vocabulary. The
     operator relays; this machine decides what is permitted, which is what
@@ -171,66 +283,9 @@ def run(operator_url: str | None = None, once: bool = False,
         raise PairingError("this agent is not paired; run: chartremotely pair")
 
     credentials = {"agent_id": agent_id, "secret": secret}
-    backoff = 1.0
-    spec: dict | None = None
-    subscriber = wake.WakeSubscriber(agent_id)
-    primed = False
+    if once:
+        _run_once(base, credentials, agent_id)
+        return
+
     halt = stop or threading.Event()
-    try:
-        while not halt.is_set():
-            started = time.monotonic()
-            try:
-                envelope = _post(f"{base}/agent/poll", credentials, timeout=POLL_TIMEOUT)
-                backoff = 1.0
-            except (urllib.error.URLError, TimeoutError, OSError):
-                # The operator being unreachable is not fatal: this machine
-                # still works locally, and the display should reconnect by
-                # itself when the operator returns.
-                time.sleep(backoff)
-                backoff = min(backoff * 2, BACKOFF_MAX)
-                if once:
-                    return
-                continue
-
-            elapsed = time.monotonic() - started
-            incoming = wake.parse_wake(envelope.get("wake"), agent_id)
-            if incoming is not None:
-                spec = incoming
-                subscriber.configure(spec if wake.can_subscribe(spec) else None)
-                # Give the sockets a moment to come up so the first idle
-                # wait can listen, rather than treating a still-connecting
-                # relay as down and polling again in 18 seconds.
-                if wake.can_subscribe(spec) and not primed:
-                    ready = time.monotonic() + CONNECT_WAIT
-                    while not subscriber.connected() and time.monotonic() < ready:
-                        time.sleep(0.05)
-                    primed = True
-
-            if envelope.get("command"):
-                _handle_command(base, credentials, envelope)
-                if once:
-                    return
-                # Drain anything else queued before going quiet again.
-                continue
-
-            if once:
-                return
-
-            mode, seconds = idle_wait(spec=spec, poll_elapsed=elapsed,
-                                      relays_connected=subscriber.connected())
-            if mode == "listen":
-                reason = subscriber.wait(seconds)
-                if reason == "timeout":
-                    continue          # fallback poll
-                # wake or reconnect: poll immediately
-                continue
-            if seconds > 0:
-                # Relay-down: a reconnect during the pause should poll at once.
-                if spec is not None:
-                    reason = subscriber.wait(seconds)
-                    if reason in ("wake", "reconnect"):
-                        continue
-                else:
-                    halt.wait(seconds)
-    finally:
-        subscriber.close()
+    asyncio.run(_listen(base, credentials, agent_id, halt))

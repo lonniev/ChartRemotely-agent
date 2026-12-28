@@ -1,4 +1,4 @@
-"""Nostr push-wake: verification, subscription, and the idle poll loop."""
+"""Shared WakeListener: kind-30078 wakes, drain, idle, reconnect, duplicates."""
 
 from __future__ import annotations
 
@@ -11,29 +11,89 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import ClassVar
+from urllib.parse import urlsplit
 
 import pytest
-from pynostr.event import Event
 from pynostr.key import PrivateKey
+from tollbooth.wake import build_wake_event
 
 from chartremotely import relay, wake
 from chartremotely.answer import Answer
 
 AGENT = "a1"
-KIND = 24101
+TOPIC = f"chartremotely:{AGENT}"
+GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 
-def _sign(key: PrivateKey, *, agent_id: str = AGENT, created_at: int | None = None,
-          kind: int = KIND, tags=None, content: str = "") -> dict:
-    event = Event(
-        kind=kind,
-        content=content,
-        pubkey=key.public_key.hex(),
-        created_at=int(time.time() if created_at is None else created_at),
-        tags=tags if tags is not None else [["d", agent_id], ["t", "chartremotely-wake"]],
+def _d_tag(event: dict) -> str | None:
+    for tag in event.get("tags") or []:
+        if isinstance(tag, list) and len(tag) >= 2 and tag[0] == "d":
+            return str(tag[1])
+    return None
+
+
+def _wake_event(key: PrivateKey, *, expires_in: float = 600, created_at: int | None = None,
+                topic: str = TOPIC, payload=None) -> dict:
+    now = int(time.time() if created_at is None else created_at)
+    return build_wake_event(
+        key.nsec,
+        topic,
+        expires_at=now + expires_in,
+        created_at=now,
+        payload=payload,
     )
-    event.sign(key.hex())
-    return event.to_dict()
+
+
+# -- spec helpers -------------------------------------------------------------
+
+def test_topic_is_chartremotely_and_the_agent_id():
+    assert wake.topic_for(AGENT) == "chartremotely:a1"
+
+
+def test_parse_wake_reads_the_operator_key_and_relays():
+    spec = wake.parse_wake({
+        "operator_pubkey": "ab" * 32,
+        "relays": ["wss://relay.example", "https://not-a-relay"],
+    }, AGENT)
+    assert spec["operator_pubkey"] == "ab" * 32
+    assert spec["relays"] == ["wss://relay.example"]
+    assert wake.can_subscribe(spec)
+
+
+def test_parse_wake_without_a_pubkey_cannot_subscribe():
+    spec = wake.parse_wake({"relays": ["wss://relay.example"]}, AGENT)
+    assert spec is not None
+    assert not wake.can_subscribe(spec)
+
+
+def test_snort_is_dropped_when_bootstrap_relays_are_passed():
+    chosen = wake.listen_relays([
+        "wss://relay.primal.net",
+        "wss://relay.snort.social",
+        "wss://relay.tollbooth-dpyc.org",
+    ])
+    assert chosen == [
+        "wss://relay.primal.net",
+        "wss://relay.tollbooth-dpyc.org",
+    ]
+
+
+def test_omitted_relays_leave_the_listener_defaults():
+    assert wake.listen_relays(None) is None
+    assert wake.listen_relays([]) is None
+
+
+def test_make_listener_uses_the_agent_topic_and_filters_snort(operator_key):
+    listener = wake.make_listener(
+        AGENT,
+        operator_key.public_key.hex(),
+        lambda _signal: None,
+        ["wss://relay.primal.net", "wss://relay.snort.social"],
+    )
+    assert listener.topic == TOPIC
+    assert listener.operator_pubkey == operator_key.public_key.hex()
+    assert listener.relays == ["wss://relay.primal.net"]
+    assert all(urlsplit(url).hostname != "relay.snort.social" for url in listener.relays)
 
 
 @pytest.fixture
@@ -41,619 +101,7 @@ def operator_key():
     return PrivateKey()
 
 
-# -- verification -------------------------------------------------------------
-
-def test_a_fresh_signed_wake_is_accepted(operator_key):
-    event = _sign(operator_key)
-    assert wake.verify_wake(event, agent_id=AGENT, operator_pubkey=operator_key.public_key.hex())
-
-
-def test_the_wrong_kind_is_refused(operator_key):
-    event = _sign(operator_key, kind=1)
-    assert not wake.verify_wake(event, agent_id=AGENT, operator_pubkey=operator_key.public_key.hex())
-
-
-def test_a_wake_from_another_key_is_refused(operator_key):
-    event = _sign(operator_key)
-    other = PrivateKey().public_key.hex()
-    assert not wake.verify_wake(event, agent_id=AGENT, operator_pubkey=other)
-
-
-def test_a_wake_for_another_agent_is_refused(operator_key):
-    event = _sign(operator_key, agent_id="ffffffffffff")
-    assert not wake.verify_wake(event, agent_id=AGENT, operator_pubkey=operator_key.public_key.hex())
-
-
-def test_a_missing_d_tag_is_refused(operator_key):
-    event = _sign(operator_key, tags=[["t", "chartremotely-wake"]])
-    assert not wake.verify_wake(event, agent_id=AGENT, operator_pubkey=operator_key.public_key.hex())
-
-
-def test_a_tampered_signature_is_refused(operator_key):
-    event = _sign(operator_key)
-    event["sig"] = "00" * 64
-    assert not wake.verify_wake(event, agent_id=AGENT, operator_pubkey=operator_key.public_key.hex())
-
-
-def test_a_tampered_id_is_refused(operator_key):
-    event = _sign(operator_key)
-    event["id"] = "11" * 32
-    assert not wake.verify_wake(event, agent_id=AGENT, operator_pubkey=operator_key.public_key.hex())
-
-
-def test_tampered_tags_are_refused(operator_key):
-    event = _sign(operator_key)
-    event["tags"] = [["d", AGENT], ["t", "other"]]
-    assert not wake.verify_wake(event, agent_id=AGENT, operator_pubkey=operator_key.public_key.hex())
-
-
-def test_a_stale_wake_is_refused(operator_key):
-    now = time.time()
-    event = _sign(operator_key, created_at=int(now - 121))
-    assert not wake.verify_wake(event, agent_id=AGENT,
-                                operator_pubkey=operator_key.public_key.hex(), now=now)
-
-
-def test_a_future_wake_is_refused(operator_key):
-    now = time.time()
-    event = _sign(operator_key, created_at=int(now + 61))
-    assert not wake.verify_wake(event, agent_id=AGENT,
-                                operator_pubkey=operator_key.public_key.hex(), now=now)
-
-
-def test_the_timestamp_bounds_are_inclusive(operator_key):
-    now = 1_700_000_000.0
-    past = _sign(operator_key, created_at=int(now - 120))
-    future = _sign(operator_key, created_at=int(now + 60))
-    pubkey = operator_key.public_key.hex()
-    assert wake.verify_wake(past, agent_id=AGENT, operator_pubkey=pubkey, now=now)
-    assert wake.verify_wake(future, agent_id=AGENT, operator_pubkey=pubkey, now=now)
-
-
-@pytest.mark.parametrize("event", [None, "wake", 7, {}, {"kind": 24101}])
-def test_a_malformed_event_is_not_a_wake(event, operator_key):
-    assert not wake.verify_wake(event, agent_id=AGENT, operator_pubkey=operator_key.public_key.hex())
-
-
-def test_content_is_ignored(operator_key):
-    event = _sign(operator_key, content="not a command")
-    assert wake.verify_wake(event, agent_id=AGENT, operator_pubkey=operator_key.public_key.hex())
-
-
-def test_parse_wake_defaults_the_fallback_to_360():
-    spec = wake.parse_wake({"kind": 24101, "relays": ["wss://relay.example"],
-                            "operator_pubkey": "ab" * 32}, AGENT)
-    assert spec["fallback_poll_seconds"] == 360
-    assert spec["filter"]["#d"] == [AGENT]
-    assert spec["filter"]["authors"] == ["ab" * 32]
-
-
-def test_parse_wake_without_a_pubkey_cannot_subscribe():
-    spec = wake.parse_wake({"kind": 24101, "relays": ["wss://relay.example"]}, AGENT)
-    assert spec is not None
-    assert not wake.can_subscribe(spec)
-
-
-# -- idle plan ----------------------------------------------------------------
-
-def test_idle_listen_uses_the_360s_fallback():
-    spec = wake.parse_wake({
-        "operator_pubkey": "ab" * 32, "relays": ["wss://relay.example"],
-        "fallback_poll_seconds": 360,
-        "filter": {"kinds": [24101], "authors": ["ab" * 32], "#d": [AGENT]},
-    }, AGENT)
-    assert relay.idle_wait(spec=spec, poll_elapsed=0.01, relays_connected=True) == ("listen", 360.0)
-
-
-def test_idle_without_a_live_relay_polls_every_18s():
-    spec = wake.parse_wake({
-        "operator_pubkey": "ab" * 32, "relays": ["wss://relay.example"],
-        "filter": {"kinds": [24101], "authors": ["ab" * 32], "#d": [AGENT]},
-    }, AGENT)
-    assert relay.idle_wait(spec=spec, poll_elapsed=0.01, relays_connected=False) == ("sleep", 18.0)
-
-
-def test_a_fast_empty_poll_without_wake_pauses():
-    assert relay.idle_wait(spec=None, poll_elapsed=0.05, relays_connected=False) == ("sleep", 3.0)
-
-
-def test_a_held_empty_poll_without_wake_does_not_pause():
-    assert relay.idle_wait(spec=None, poll_elapsed=25.0, relays_connected=False) == ("sleep", 0.0)
-
-
-# -- subscriber ---------------------------------------------------------------
-
-class FakeSocket:
-    def __init__(self, inbox: list, closed: threading.Event):
-        self.inbox = inbox
-        self.closed = closed
-        self.sent: list[str] = []
-        self.timeout = None
-
-    def send(self, data):
-        self.sent.append(data)
-
-    def settimeout(self, timeout):
-        self.timeout = timeout
-
-    def recv(self):
-        deadline = time.time() + (self.timeout or 1)
-        while time.time() < deadline:
-            if self.closed.is_set():
-                raise ConnectionError("closed")
-            if self.inbox:
-                return self.inbox.pop(0)
-            time.sleep(0.01)
-        raise TimeoutError("timed out")
-
-    def close(self):
-        self.closed.set()
-
-
-def test_a_verified_event_sets_wake_and_a_duplicate_does_not(operator_key):
-    inbox: list[str] = []
-    closed = threading.Event()
-    sock = FakeSocket(inbox, closed)
-
-    sub = wake.WakeSubscriber(AGENT, connect=lambda url: sock)
-    spec = wake.parse_wake({
-        "operator_pubkey": operator_key.public_key.hex(),
-        "relays": ["ws://relay.test"],
-        "filter": {"kinds": [24101], "authors": [operator_key.public_key.hex()], "#d": [AGENT]},
-    }, AGENT)
-    sub.configure(spec)
-    deadline = time.time() + 2
-    while not sub.connected() and time.time() < deadline:
-        time.sleep(0.01)
-    assert sub.connected()
-    event = _sign(operator_key)
-    inbox.append(json.dumps(["EVENT", "chartremotely-wake", event]))
-    assert sub.wait(1.0) == "wake"
-    inbox.append(json.dumps(["EVENT", "chartremotely-wake", event]))
-    assert sub.wait(0.3) == "timeout"
-    sub.close()
-
-
-def test_an_unverified_event_does_not_wake(operator_key):
-    inbox: list[str] = []
-    closed = threading.Event()
-    sock = FakeSocket(inbox, closed)
-    sub = wake.WakeSubscriber(AGENT, connect=lambda url: sock)
-    spec = wake.parse_wake({
-        "operator_pubkey": operator_key.public_key.hex(),
-        "relays": ["ws://relay.test"],
-        "filter": {"kinds": [24101], "authors": [operator_key.public_key.hex()], "#d": [AGENT]},
-    }, AGENT)
-    sub.configure(spec)
-    deadline = time.time() + 2
-    while not sub.connected() and time.time() < deadline:
-        time.sleep(0.01)
-    stranger = PrivateKey()
-    inbox.append(json.dumps(["EVENT", "chartremotely-wake", _sign(stranger)]))
-    assert sub.wait(0.4) == "timeout"
-    sub.close()
-
-
-def test_reconnect_is_signalled_after_a_drop(operator_key):
-    sockets = []
-
-    def connect(url):
-        closed = threading.Event()
-        sock = FakeSocket([], closed)
-        sockets.append(sock)
-        return sock
-
-    sub = wake.WakeSubscriber(AGENT, connect=connect)
-    spec = wake.parse_wake({
-        "operator_pubkey": operator_key.public_key.hex(),
-        "relays": ["ws://relay.test"],
-        "filter": {"kinds": [24101], "authors": [operator_key.public_key.hex()], "#d": [AGENT]},
-    }, AGENT)
-    sub.configure(spec)
-    deadline = time.time() + 2
-    while not sub.connected() and time.time() < deadline:
-        time.sleep(0.01)
-    assert sub.connected()
-    sockets[0].close()
-    deadline = time.time() + 3
-    while sub.connected() and time.time() < deadline:
-        time.sleep(0.01)
-    assert sub.wait(3.0) == "reconnect"
-    sub.close()
-
-
-# -- relay error logs ---------------------------------------------------------
-
-HTML_503 = (
-    "<!DOCTYPE html>\n<html>\n<head><title>503 Service Temporarily Unavailable"
-    "</title></head>\n<body>\n<center><h1>503 Service Temporarily Unavailable"
-    "</h1></center>\n<hr><center>nginx</center>\n</body>\n</html>\n"
-)
-
-
-def _handshake_503():
-    from websocket import WebSocketBadStatusException
-    message = (
-        "Handshake status 503 Service Unavailable -+-+- "
-        "{'content-type': 'text/html'} -+-+- " + HTML_503
-    )
-    return WebSocketBadStatusException(
-        message, 503, "Service Unavailable",
-        {"content-type": "text/html"}, HTML_503.encode(),
-    )
-
-
-def _wake_spec(operator_key, relays=None):
-    pubkey = operator_key.public_key.hex()
-    return wake.parse_wake({
-        "operator_pubkey": pubkey,
-        "relays": relays or ["ws://relay.test"],
-        "filter": {"kinds": [24101], "authors": [pubkey], "#d": [AGENT]},
-    }, AGENT)
-
-
-def test_a_handshake_html_body_is_one_short_status_line():
-    detail = wake.format_relay_error(_handshake_503())
-    assert detail == "HTTP 503 Service Unavailable"
-    assert "\n" not in detail
-    assert "<" not in detail
-    assert "html" not in detail.lower()
-    assert len(detail) <= wake.ERROR_DETAIL_MAX
-
-
-def test_an_html_error_string_is_stripped_and_kept_on_one_line():
-    detail = wake.format_relay_error(RuntimeError(
-        "Handshake failed\n" + HTML_503 + "upstream timed out"
-    ))
-    assert "\n" not in detail
-    assert "<" not in detail
-    assert "DOCTYPE" not in detail
-    assert "Handshake failed" in detail
-    assert "upstream timed out" in detail
-    assert len(detail) <= wake.ERROR_DETAIL_MAX
-
-
-def test_a_long_relay_error_is_capped():
-    detail = wake.format_relay_error(RuntimeError("relay said " + ("x" * 400)))
-    assert len(detail) <= wake.ERROR_DETAIL_MAX
-    assert detail.endswith("...")
-    assert "\n" not in detail
-
-
-def test_a_failing_relay_logs_the_html_handshake_as_one_line(monkeypatch, operator_key):
-    logs: list[str] = []
-    monkeypatch.setattr(wake, "_log", logs.append)
-    monkeypatch.setattr(wake, "RECONNECT_BACKOFF_START", 0.05)
-    monkeypatch.setattr(wake, "RECONNECT_BACKOFF_MAX", 0.05)
-
-    def connect(url):
-        raise _handshake_503()
-
-    sub = wake.WakeSubscriber(AGENT, connect=connect)
-    sub.configure(_wake_spec(operator_key))
-    deadline = time.time() + 2
-    while not any("disconnected" in line for line in logs) and time.time() < deadline:
-        time.sleep(0.01)
-    sub.close()
-    drops = [line for line in logs if "disconnected" in line]
-    assert drops, "the handshake failure was never logged"
-    line = drops[0]
-    assert line == "ws://relay.test disconnected (HTTP 503 Service Unavailable)"
-    assert "\n" not in line
-    assert "<html" not in line.lower()
-    assert "DOCTYPE" not in line
-
-
-def test_repeated_handshake_failures_do_not_spam_the_log(monkeypatch, operator_key):
-    logs: list[str] = []
-    attempts = {"n": 0}
-    monkeypatch.setattr(wake, "_log", logs.append)
-    monkeypatch.setattr(wake, "RECONNECT_BACKOFF_START", 0.02)
-    monkeypatch.setattr(wake, "RECONNECT_BACKOFF_MAX", 0.02)
-    monkeypatch.setattr(wake, "DISCONNECT_LOG_SECONDS", 60.0)
-
-    def connect(url):
-        attempts["n"] += 1
-        raise _handshake_503()
-
-    sub = wake.WakeSubscriber(AGENT, connect=connect)
-    sub.configure(_wake_spec(operator_key))
-    deadline = time.time() + 2
-    while attempts["n"] < 5 and time.time() < deadline:
-        time.sleep(0.01)
-    sub.close()
-    drops = [line for line in logs if "disconnected" in line]
-    assert attempts["n"] >= 5
-    assert len(drops) == 1
-    assert drops[0] == "ws://relay.test disconnected (HTTP 503 Service Unavailable)"
-
-
-def test_a_changed_disconnect_reason_is_logged_at_once(monkeypatch, operator_key):
-    logs: list[str] = []
-    attempts = {"n": 0}
-    monkeypatch.setattr(wake, "_log", logs.append)
-    monkeypatch.setattr(wake, "RECONNECT_BACKOFF_START", 0.02)
-    monkeypatch.setattr(wake, "RECONNECT_BACKOFF_MAX", 0.02)
-    monkeypatch.setattr(wake, "DISCONNECT_LOG_SECONDS", 60.0)
-
-    def connect(url):
-        attempts["n"] += 1
-        if attempts["n"] == 1:
-            raise _handshake_503()
-        raise ConnectionError("relay closed")
-
-    sub = wake.WakeSubscriber(AGENT, connect=connect)
-    sub.configure(_wake_spec(operator_key))
-    deadline = time.time() + 2
-    while attempts["n"] < 3 and time.time() < deadline:
-        time.sleep(0.01)
-    sub.close()
-    drops = [line for line in logs if "disconnected" in line]
-    assert drops[0] == "ws://relay.test disconnected (HTTP 503 Service Unavailable)"
-    assert "ws://relay.test disconnected (relay closed)" in drops
-    assert all("\n" not in line and "<" not in line for line in drops)
-
-
-def test_the_same_disconnect_is_logged_again_after_the_throttle(monkeypatch, operator_key):
-    logs: list[str] = []
-    attempts = {"n": 0}
-    monkeypatch.setattr(wake, "_log", logs.append)
-    monkeypatch.setattr(wake, "RECONNECT_BACKOFF_START", 0.02)
-    monkeypatch.setattr(wake, "RECONNECT_BACKOFF_MAX", 0.02)
-    monkeypatch.setattr(wake, "DISCONNECT_LOG_SECONDS", 0.08)
-
-    def connect(url):
-        attempts["n"] += 1
-        raise _handshake_503()
-
-    sub = wake.WakeSubscriber(AGENT, connect=connect)
-    sub.configure(_wake_spec(operator_key))
-    deadline = time.time() + 2
-    while (len([line for line in logs if "disconnected" in line]) < 2
-           and time.time() < deadline):
-        time.sleep(0.01)
-    sub.close()
-    drops = [line for line in logs if "disconnected" in line]
-    assert len(drops) >= 2
-    assert attempts["n"] > len(drops)
-
-
-# -- relay loop ---------------------------------------------------------------
-
-class WakeOperator(BaseHTTPRequestHandler):
-    commands: ClassVar[list] = []
-    results: ClassVar[list] = []
-    polls: ClassVar[list] = []
-    wake_body: ClassVar[dict | None] = None
-    hold: ClassVar[float] = 0.0
-
-    def do_POST(self):
-        length = int(self.headers.get("Content-Length") or 0)
-        body = json.loads(self.rfile.read(length) or b"{}")
-        if self.path == "/agent/poll":
-            if type(self).hold:
-                time.sleep(type(self).hold)
-            type(self).polls.append(time.monotonic())
-            payload = type(self).commands.pop(0) if type(self).commands else {}
-            if type(self).wake_body is not None:
-                payload = {**payload, "wake": type(self).wake_body}
-        elif self.path == "/agent/result":
-            type(self).results.append(body)
-            payload = {"accepted": True}
-        else:
-            self.send_response(404)
-            self.end_headers()
-            return
-        raw = json.dumps(payload).encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(raw)))
-        self.end_headers()
-        self.wfile.write(raw)
-
-    def log_message(self, *args):
-        pass
-
-
-@pytest.fixture
-def paired(monkeypatch, tmp_path):
-    from chartremotely import config
-    monkeypatch.setattr(config, "CONFIG_DIR", tmp_path)
-    monkeypatch.setattr(config, "CONFIG_PATH", tmp_path / "config.json")
-    WakeOperator.commands = []
-    WakeOperator.results = []
-    WakeOperator.polls = []
-    WakeOperator.wake_body = None
-    WakeOperator.hold = 0.0
-    server = HTTPServer(("127.0.0.1", 0), WakeOperator)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    base = f"http://127.0.0.1:{server.server_port}"
-    config.update(operator_url=base, agent_id="a1", agent_secret="s1")
-    yield base
-    server.shutdown()
-
-
-def _wake_body(key: PrivateKey, relays: list[str], fallback: float = 360) -> dict:
-    pubkey = key.public_key.hex()
-    return {
-        "kind": 24101,
-        "tag": "d",
-        "topic": "chartremotely-wake",
-        "relays": relays,
-        "operator_pubkey": pubkey,
-        "authors": [pubkey],
-        "filter": {"kinds": [24101], "authors": [pubkey], "#d": ["a1"]},
-        "fallback_poll_seconds": fallback,
-        "connected_within_seconds": 450,
-    }
-
-
-class ScriptedSubscriber:
-    """Stand-in for WakeSubscriber: tests drive wake / reconnect / connected."""
-
-    def __init__(self, agent_id):
-        self.agent_id = agent_id
-        self._connected = True
-        self._reason = None
-        self._configured = None
-        self.waits: list[float] = []
-
-    def configure(self, spec):
-        self._configured = spec
-
-    def connected(self):
-        return self._connected
-
-    def wait(self, timeout):
-        self.waits.append(timeout)
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            if self._reason:
-                reason, self._reason = self._reason, None
-                return reason
-            time.sleep(0.01)
-        return "timeout"
-
-    def close(self):
-        pass
-
-    def fire(self, reason):
-        self._reason = reason
-
-
-def test_a_verified_wake_polls_immediately_and_drains_commands(paired, monkeypatch, operator_key):
-    WakeOperator.wake_body = _wake_body(operator_key, ["ws://relay.test"], fallback=30)
-    holder = {}
-
-    def factory(agent_id):
-        holder["sub"] = ScriptedSubscriber(agent_id)
-        return holder["sub"]
-
-    monkeypatch.setattr(wake, "WakeSubscriber", factory)
-    monkeypatch.setattr(relay, "execute", lambda cmd: Answer(f"dispatched:{cmd}"))
-    stop = threading.Event()
-    thread = threading.Thread(target=relay.run, kwargs={"stop": stop}, daemon=True)
-    thread.start()
-    deadline = time.time() + 2
-    while len(WakeOperator.polls) < 1 and time.time() < deadline:
-        time.sleep(0.01)
-    assert len(WakeOperator.polls) == 1
-    WakeOperator.commands.extend([
-        {"id": "r1", "command": "read"},
-        {"id": "r2", "command": "read"},
-    ])
-    holder["sub"].fire("wake")
-    deadline = time.time() + 2
-    while len(WakeOperator.results) < 2 and time.time() < deadline:
-        time.sleep(0.01)
-    stop.set()
-    thread.join(timeout=2)
-    assert [r["id"] for r in WakeOperator.results] == ["r1", "r2"]
-    # first idle poll, then wake poll + drain polls until empty
-    assert len(WakeOperator.polls) >= 4
-
-
-def test_idle_subscribed_waits_the_fallback_before_polling_again(paired, monkeypatch, operator_key):
-    WakeOperator.wake_body = _wake_body(operator_key, ["ws://relay.test"], fallback=0.4)
-    monkeypatch.setattr(wake, "WakeSubscriber", ScriptedSubscriber)
-    stop = threading.Event()
-    thread = threading.Thread(target=relay.run, kwargs={"stop": stop}, daemon=True)
-    thread.start()
-    time.sleep(0.2)
-    assert len(WakeOperator.polls) == 1
-    time.sleep(0.4)
-    stop.set()
-    thread.join(timeout=2)
-    assert len(WakeOperator.polls) >= 2
-
-
-def test_all_relays_down_falls_back_to_the_short_poll(paired, monkeypatch, operator_key):
-    WakeOperator.wake_body = _wake_body(operator_key, ["ws://relay.test"], fallback=30)
-    monkeypatch.setattr(relay, "RELAY_DOWN_POLL", 0.15)
-    monkeypatch.setattr(relay, "CONNECT_WAIT", 0.05)
-
-    class Down(ScriptedSubscriber):
-        def connected(self):
-            return False
-
-    monkeypatch.setattr(wake, "WakeSubscriber", Down)
-    stop = threading.Event()
-    thread = threading.Thread(target=relay.run, kwargs={"stop": stop}, daemon=True)
-    thread.start()
-    time.sleep(0.5)
-    stop.set()
-    thread.join(timeout=2)
-    assert len(WakeOperator.polls) >= 2
-
-
-def test_a_relay_reconnect_polls_at_once(paired, monkeypatch, operator_key):
-    WakeOperator.wake_body = _wake_body(operator_key, ["ws://relay.test"], fallback=30)
-    holder = {}
-
-    def factory(agent_id):
-        holder["sub"] = ScriptedSubscriber(agent_id)
-        holder["sub"]._connected = False
-        return holder["sub"]
-
-    monkeypatch.setattr(wake, "WakeSubscriber", factory)
-    monkeypatch.setattr(relay, "RELAY_DOWN_POLL", 5.0)
-    monkeypatch.setattr(relay, "CONNECT_WAIT", 0.05)
-    stop = threading.Event()
-    thread = threading.Thread(target=relay.run, kwargs={"stop": stop}, daemon=True)
-    thread.start()
-    deadline = time.time() + 2
-    while len(WakeOperator.polls) < 1 and time.time() < deadline:
-        time.sleep(0.01)
-    holder["sub"]._connected = True
-    holder["sub"].fire("reconnect")
-    deadline = time.time() + 2
-    while len(WakeOperator.polls) < 2 and time.time() < deadline:
-        time.sleep(0.01)
-    stop.set()
-    thread.join(timeout=2)
-    assert len(WakeOperator.polls) >= 2
-
-
-def test_an_old_server_that_holds_the_poll_is_followed_at_once(paired, monkeypatch):
-    WakeOperator.hold = 0.05
-    monkeypatch.setattr(relay, "HOLD_SECONDS", 0.01)
-    sleeps = []
-    real_wait = threading.Event.wait
-
-    def spy(self, timeout=None):
-        sleeps.append(timeout)
-        return real_wait(self, timeout)
-
-    monkeypatch.setattr(threading.Event, "wait", spy)
-    stop = threading.Event()
-    thread = threading.Thread(target=relay.run, kwargs={"stop": stop}, daemon=True)
-    thread.start()
-    time.sleep(0.25)
-    stop.set()
-    thread.join(timeout=2)
-    assert len(WakeOperator.polls) >= 2
-    assert 3.0 not in sleeps
-
-
-def test_a_fast_empty_poll_without_wake_does_not_spin(paired, monkeypatch):
-    monkeypatch.setattr(relay, "QUICK_EMPTY_PAUSE", 0.2)
-    stop = threading.Event()
-    thread = threading.Thread(target=relay.run, kwargs={"stop": stop}, daemon=True)
-    thread.start()
-    time.sleep(0.15)
-    polls_early = len(WakeOperator.polls)
-    time.sleep(0.3)
-    stop.set()
-    thread.join(timeout=2)
-    assert polls_early == 1
-    assert len(WakeOperator.polls) >= 2
-
-
 # -- a real local websocket relay --------------------------------------------
-
-GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-
 
 def _recv_exact(conn: socket.socket, n: int) -> bytes:
     buf = b""
@@ -682,7 +130,6 @@ def _read_frame(conn: socket.socket) -> str:
     if opcode == 8:
         raise ConnectionError("close")
     if opcode == 9:
-        # ping: answer with a pong of the same payload
         pong = bytearray([0x8A, len(payload)]) + payload
         conn.sendall(pong)
         return _read_frame(conn)
@@ -702,7 +149,9 @@ def _send_frame(conn: socket.socket, text: str) -> None:
     conn.sendall(header + payload)
 
 
-class MiniRelay:
+class LocalNostrRelay:
+    """In-process relay: store replaceable events, answer REQ, push live."""
+
     def __init__(self):
         self.sock = socket.socket()
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -711,7 +160,10 @@ class MiniRelay:
         self.sock.settimeout(0.2)
         self.port = self.sock.getsockname()[1]
         self.clients: list[socket.socket] = []
+        self.subs: dict[socket.socket, dict[str, dict]] = {}
+        self.events: dict[tuple[str, int, str], dict] = {}
         self.reqs: list[str] = []
+        self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._serve, daemon=True)
         self._thread.start()
@@ -719,6 +171,40 @@ class MiniRelay:
     @property
     def url(self) -> str:
         return f"ws://127.0.0.1:{self.port}"
+
+    def _matches(self, event: dict, filt: dict) -> bool:
+        kinds = filt.get("kinds")
+        if kinds is not None and event.get("kind") not in kinds:
+            return False
+        authors = filt.get("authors")
+        if authors is not None and event.get("pubkey") not in authors:
+            return False
+        d_wanted = filt.get("#d")
+        return d_wanted is None or _d_tag(event) in d_wanted
+
+    def store(self, event: dict) -> None:
+        key = (str(event["pubkey"]), int(event["kind"]), _d_tag(event) or "")
+        with self._lock:
+            current = self.events.get(key)
+            if current is None or int(event["created_at"]) >= int(current["created_at"]):
+                self.events[key] = dict(event)
+
+    def publish(self, event: dict) -> None:
+        self.store(event)
+        self._fanout(event)
+
+    def drop_clients(self) -> None:
+        with self._lock:
+            clients = list(self.clients)
+        for conn in clients:
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                conn.close()
+            except OSError:
+                pass
 
     def _serve(self):
         while not self._stop.is_set():
@@ -750,49 +236,325 @@ class MiniRelay:
                 "Connection: Upgrade\r\n"
                 f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
             ).encode())
-            self.clients.append(conn)
+            with self._lock:
+                self.clients.append(conn)
+                self.subs[conn] = {}
             while not self._stop.is_set():
-                self.reqs.append(_read_frame(conn))
+                self._handle(conn, _read_frame(conn))
         except (OSError, ConnectionError, TimeoutError):
             pass
+        finally:
+            with self._lock:
+                if conn in self.clients:
+                    self.clients.remove(conn)
+                self.subs.pop(conn, None)
 
-    def publish(self, event: dict) -> None:
-        message = json.dumps(["EVENT", "chartremotely-wake", event])
-        for conn in list(self.clients):
+    def _handle(self, conn: socket.socket, raw: str) -> None:
+        try:
+            frame = json.loads(raw)
+        except json.JSONDecodeError:
+            return
+        if not isinstance(frame, list) or not frame:
+            return
+        kind = frame[0]
+        if kind == "REQ" and len(frame) >= 3:
+            sub_id = str(frame[1])
+            filt = frame[2] if isinstance(frame[2], dict) else {}
+            with self._lock:
+                self.reqs.append(raw)
+                self.subs.setdefault(conn, {})[sub_id] = filt
+                matched = [ev for ev in self.events.values() if self._matches(ev, filt)]
+            matched.sort(key=lambda ev: int(ev.get("created_at", 0)), reverse=True)
+            limit = filt.get("limit")
+            if isinstance(limit, int):
+                matched = matched[:limit]
+            for event in matched:
+                _send_frame(conn, json.dumps(["EVENT", sub_id, event]))
+            _send_frame(conn, json.dumps(["EOSE", sub_id]))
+        elif kind == "CLOSE" and len(frame) >= 2:
+            with self._lock:
+                self.subs.get(conn, {}).pop(str(frame[1]), None)
+
+    def _fanout(self, event: dict) -> None:
+        with self._lock:
+            targets = [
+                (conn, sub_id)
+                for conn, subs in self.subs.items()
+                for sub_id, filt in subs.items()
+                if self._matches(event, filt)
+            ]
+        for conn, sub_id in targets:
             try:
-                _send_frame(conn, message)
+                _send_frame(conn, json.dumps(["EVENT", sub_id, event]))
             except OSError:
                 pass
 
     def close(self):
         self._stop.set()
-        for conn in list(self.clients):
-            try:
-                conn.close()
-            except OSError:
-                pass
+        self.drop_clients()
         try:
             self.sock.close()
         except OSError:
             pass
 
 
-def test_the_subscriber_reqs_the_wake_filter_and_accepts_a_live_ping(operator_key):
-    mini = MiniRelay()
+# -- relay loop ---------------------------------------------------------------
+
+class WakeOperator(BaseHTTPRequestHandler):
+    commands: ClassVar[list] = []
+    results: ClassVar[list] = []
+    polls: ClassVar[list] = []
+    wake_body: ClassVar[dict | None] = None
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        body = json.loads(self.rfile.read(length) or b"{}")
+        if self.path == "/agent/poll":
+            type(self).polls.append(time.monotonic())
+            payload = type(self).commands.pop(0) if type(self).commands else {}
+            if type(self).wake_body is not None:
+                payload = {**payload, "wake": type(self).wake_body}
+        elif self.path == "/agent/result":
+            type(self).results.append(body)
+            payload = {"accepted": True}
+        else:
+            self.send_response(404)
+            self.end_headers()
+            return
+        raw = json.dumps(payload).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def log_message(self, *args):
+        pass
+
+
+def _wake_body(key: PrivateKey, relays: list[str]) -> dict:
+    pubkey = key.public_key.hex()
+    return {
+        "kind": 30078,
+        "topic": TOPIC,
+        "relays": relays,
+        "operator_pubkey": pubkey,
+        "authors": [pubkey],
+    }
+
+
+@pytest.fixture
+def local_relay():
+    server = LocalNostrRelay()
     try:
-        sub = wake.WakeSubscriber(AGENT)
-        spec = wake.parse_wake(_wake_body(operator_key, [mini.url]), AGENT)
-        sub.configure(spec)
-        deadline = time.time() + 3
-        while not mini.reqs and time.time() < deadline:
-            time.sleep(0.02)
-        assert mini.reqs, "the subscriber never sent REQ"
-        req = json.loads(mini.reqs[0])
-        assert req[0] == "REQ"
-        assert req[2]["kinds"] == [24101]
-        assert req[2]["#d"] == [AGENT]
-        mini.publish(_sign(operator_key))
-        assert sub.wait(2.0) == "wake"
-        sub.close()
+        yield server
     finally:
-        mini.close()
+        server.close()
+
+
+@pytest.fixture
+def paired(monkeypatch, tmp_path, operator_key, local_relay):
+    from chartremotely import config
+    monkeypatch.setattr(config, "CONFIG_DIR", tmp_path)
+    monkeypatch.setattr(config, "CONFIG_PATH", tmp_path / "config.json")
+    WakeOperator.commands = []
+    WakeOperator.results = []
+    WakeOperator.polls = []
+    WakeOperator.wake_body = _wake_body(operator_key, [local_relay.url])
+    server = HTTPServer(("127.0.0.1", 0), WakeOperator)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    config.update(
+        operator_url=base,
+        agent_id=AGENT,
+        agent_secret="s1",
+        operator_pubkey=operator_key.public_key.hex(),
+        wake_relays=[local_relay.url],
+    )
+    yield base
+    server.shutdown()
+
+
+def _start_relay_loop():
+    stop = threading.Event()
+    thread = threading.Thread(target=relay.run, kwargs={"stop": stop}, daemon=True)
+    thread.start()
+    return stop, thread
+
+
+def _wait_until(predicate, timeout=3.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if predicate():
+            return
+        time.sleep(0.02)
+    raise AssertionError("condition not reached in time")
+
+
+def _wait_for_drain(expected_polls: int, timeout=6.0):
+    """Wait until the wake drain has issued its terminating empty poll."""
+    _wait_until(lambda: len(WakeOperator.polls) >= expected_polls, timeout=timeout)
+
+
+def test_the_listener_reqs_kind_30078_for_this_agent(paired, local_relay, operator_key):
+    stop, thread = _start_relay_loop()
+    try:
+        _wait_until(lambda: bool(local_relay.reqs))
+        req = json.loads(local_relay.reqs[0])
+        assert req[0] == "REQ"
+        assert req[2]["kinds"] == [30078]
+        assert req[2]["#d"] == [TOPIC]
+        assert req[2]["authors"] == [operator_key.public_key.hex()]
+        assert req[2]["limit"] == 1
+    finally:
+        stop.set()
+        thread.join(timeout=3)
+
+
+def test_a_kind_30078_wake_polls_and_drains_commands(paired, monkeypatch, local_relay, operator_key):
+    monkeypatch.setattr(relay, "execute", lambda cmd: Answer(f"dispatched:{cmd}"))
+    stop, thread = _start_relay_loop()
+    try:
+        _wait_until(lambda: bool(local_relay.reqs))
+        time.sleep(0.2)
+        assert WakeOperator.polls == []
+        WakeOperator.commands.extend([
+            {"id": "r1", "command": "read"},
+            {"id": "r2", "command": "read"},
+        ])
+        local_relay.publish(_wake_event(operator_key, payload={"reason": "queued"}))
+        _wait_until(lambda: len(WakeOperator.results) == 2)
+        # wake poll, drain poll, empty poll — the result lands before the empty poll
+        _wait_for_drain(3)
+        assert [r["id"] for r in WakeOperator.results] == ["r1", "r2"]
+        assert len(WakeOperator.polls) >= 3
+    finally:
+        stop.set()
+        thread.join(timeout=3)
+
+
+def test_idle_does_not_poll(paired, local_relay):
+    stop, thread = _start_relay_loop()
+    try:
+        _wait_until(lambda: bool(local_relay.reqs))
+        time.sleep(0.6)
+        assert WakeOperator.polls == []
+    finally:
+        stop.set()
+        thread.join(timeout=3)
+
+
+def test_reconnect_without_a_new_wake_does_not_poll(paired, local_relay, operator_key):
+    stop, thread = _start_relay_loop()
+    try:
+        _wait_until(lambda: bool(local_relay.reqs))
+        local_relay.store(_wake_event(operator_key))
+        local_relay.drop_clients()
+        _wait_until(lambda: len(local_relay.reqs) >= 2, timeout=6.0)
+        # The stored event is re-read on reconnect. The first delivery may
+        # wake once; if it does, wait for that drain's terminating empty poll.
+        if WakeOperator.polls:
+            _wait_for_drain(1)
+        time.sleep(0.4)
+        polls_after_first = len(WakeOperator.polls)
+        local_relay.drop_clients()
+        _wait_until(lambda: len(local_relay.reqs) >= 3, timeout=6.0)
+        time.sleep(0.4)
+        assert len(WakeOperator.polls) == polls_after_first
+    finally:
+        stop.set()
+        thread.join(timeout=3)
+
+
+def test_reconnect_with_a_missed_wake_polls_once(paired, monkeypatch, local_relay, operator_key):
+    monkeypatch.setattr(relay, "execute", lambda cmd: Answer(f"dispatched:{cmd}"))
+    stop, thread = _start_relay_loop()
+    try:
+        _wait_until(lambda: bool(local_relay.reqs))
+        time.sleep(0.15)
+        assert WakeOperator.polls == []
+        local_relay.drop_clients()
+        WakeOperator.commands.append({"id": "r1", "command": "read"})
+        local_relay.store(_wake_event(operator_key, payload="caught-up"))
+        _wait_until(lambda: WakeOperator.results, timeout=6.0)
+        # Result r1 is posted before the drain's terminating empty poll.
+        _wait_for_drain(2)
+        assert [r["id"] for r in WakeOperator.results] == ["r1"]
+        polls = len(WakeOperator.polls)
+        time.sleep(0.3)
+        assert len(WakeOperator.polls) == polls
+    finally:
+        stop.set()
+        thread.join(timeout=3)
+
+
+def test_a_duplicate_wake_does_not_poll_twice(paired, monkeypatch, local_relay, operator_key):
+    monkeypatch.setattr(relay, "execute", lambda cmd: Answer(f"dispatched:{cmd}"))
+    stop, thread = _start_relay_loop()
+    try:
+        _wait_until(lambda: bool(local_relay.reqs))
+        event = _wake_event(operator_key)
+        local_relay.publish(event)
+        _wait_for_drain(1)
+        polls = len(WakeOperator.polls)
+        local_relay.publish(event)
+        time.sleep(0.4)
+        assert len(WakeOperator.polls) == polls
+    finally:
+        stop.set()
+        thread.join(timeout=3)
+
+
+def test_an_expired_wake_does_not_poll(paired, local_relay, operator_key):
+    stop, thread = _start_relay_loop()
+    try:
+        _wait_until(lambda: bool(local_relay.reqs))
+        expired = _wake_event(operator_key, expires_in=-5, created_at=int(time.time()) - 10)
+        local_relay.publish(expired)
+        time.sleep(0.4)
+        assert WakeOperator.polls == []
+        local_relay.publish(_wake_event(operator_key, payload="ok"))
+        _wait_for_drain(1)
+    finally:
+        stop.set()
+        thread.join(timeout=3)
+
+
+def test_a_wake_from_another_key_does_not_poll(paired, local_relay):
+    stop, thread = _start_relay_loop()
+    try:
+        _wait_until(lambda: bool(local_relay.reqs))
+        local_relay.publish(_wake_event(PrivateKey()))
+        time.sleep(0.4)
+        assert WakeOperator.polls == []
+    finally:
+        stop.set()
+        thread.join(timeout=3)
+
+
+def test_an_unpaired_restart_learns_the_key_from_one_poll_then_sleeps(
+        monkeypatch, tmp_path, operator_key, local_relay):
+    from chartremotely import config
+    monkeypatch.setattr(config, "CONFIG_DIR", tmp_path)
+    monkeypatch.setattr(config, "CONFIG_PATH", tmp_path / "config.json")
+    WakeOperator.commands = []
+    WakeOperator.results = []
+    WakeOperator.polls = []
+    WakeOperator.wake_body = _wake_body(operator_key, [local_relay.url])
+    server = HTTPServer(("127.0.0.1", 0), WakeOperator)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    config.update(operator_url=base, agent_id=AGENT, agent_secret="s1")
+    stop, loop = _start_relay_loop()
+    try:
+        _wait_until(lambda: len(WakeOperator.polls) == 1)
+        _wait_until(lambda: bool(local_relay.reqs))
+        time.sleep(0.5)
+        assert len(WakeOperator.polls) == 1
+        assert config.load()["operator_pubkey"] == operator_key.public_key.hex()
+    finally:
+        stop.set()
+        loop.join(timeout=3)
+        server.shutdown()
