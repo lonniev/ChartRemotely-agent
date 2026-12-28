@@ -267,6 +267,9 @@ wheels = [
 name = "chartremotely"
 version = "0.3.0"
 source = { editable = "." }
+dependencies = [
+    { name = "tollbooth-dpyc", extra = ["nostr"] },
+]
 
 [package.optional-dependencies]
 dev = [
@@ -296,7 +299,8 @@ requires-dist = [
     { name = "pyobjc-framework-security", marker = "extra == 'macos'", specifier = ">=10" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.6" },
-    { name = "tollbooth-dpyc", extras = ["nostr"], marker = "extra == 'setup'", specifier = "==0.144.0" },
+    { name = "tollbooth-dpyc", extras = ["nostr"], specifier = "==0.148.0" },
+    { name = "tollbooth-dpyc", extras = ["nostr"], marker = "extra == 'setup'", specifier = "==0.148.0" },
     { name = "websocket-client", marker = "extra == 'dev'", specifier = ">=1.8" },
 ]
 provides-extras = ["macos", "setup", "dev"]
@@ -1222,7 +1226,7 @@ sdist = { url = "https://files.pythonhosted.org/packages/bb/89/6df40b0c5fd9a1c30
 
 [[package]]
 name = "tollbooth-dpyc"
-version = "0.144.0"
+version = "0.148.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "coincurve" },
@@ -1230,9 +1234,9 @@ dependencies = [
     { name = "httpx" },
     { name = "pynostr" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/1d/c1/fb0851857eb794b3203110a4763fb896583b99c0b925824e6b91f97ede7b/tollbooth_dpyc-0.144.0.tar.gz", hash = "sha256:c390426a2a80bfd66dde94877a3e763e78c01e4f65f7d2bf8ad35c00df555de6", size = 3157096, upload-time = "2026-12-25T02:24:16.119Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/56/36/1ca35130dcc8659a327a063a0ee2f68aa360b89132ac16eb6ccb2cca598d/tollbooth_dpyc-0.148.0.tar.gz", hash = "sha256:e2bca46c82f241f4ac15bbf3f62a53c9931055ed04715b774f71b234437a26fe", size = 3184360, upload-time = "2026-12-28T16:18:03.99Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/96/2f/dbf231ced6072f1a525e1bdf3c9169b7a0090e7fbdbc770ea4ccc4f639aa/tollbooth_dpyc-0.144.0-py3-none-any.whl", hash = "sha256:7049f10d087ed494b72c58c136239d5411b9511882bfb9478976af88820bd70e", size = 591061, upload-time = "2026-12-25T02:24:14.252Z" },
+    { url = "https://files.pythonhosted.org/packages/d1/89/5d8913501c993917b3fa30d5548dcc673d207352ecd73a0e3934920c367e/tollbooth_dpyc-0.148.0-py3-none-any.whl", hash = "sha256:0c34cfb44a1e97cb2219d7ab4a54749c7ad0ba385ac9fc112ce28316e6fbd6b3", size = 606899, upload-time = "2026-12-28T16:18:01.881Z" },
 ]
 
 [package.optional-dependencies]
