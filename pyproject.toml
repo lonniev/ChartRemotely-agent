@@ -13,7 +13,7 @@ keywords = ["thinkorswim", "accessibility", "automation", "charting"]
 # CI must be able to run the logic tests on Linux.
 # The relay's wake listener is tollbooth.wake.WakeListener, so the Nostr
 # extra is a core dependency: an idle agent cannot wait on relays without it.
-dependencies = ["tollbooth-dpyc[nostr]==0.151.0"]
+dependencies = ["tollbooth-dpyc[nostr]==0.155.0"]
 
 [project.optional-dependencies]
 macos = [
@@ -29,7 +29,7 @@ macos = [
 # code is the tollbooth-dpyc SDK's own, never rewritten here. The SDK is a
 # core dependency; this extra remains so existing install commands keep
 # naming it.
-setup = ["tollbooth-dpyc[nostr]==0.151.0"]
+setup = ["tollbooth-dpyc[nostr]==0.155.0"]
 dev = ["pytest>=8", "ruff>=0.6", "pynostr==0.7.0", "websocket-client>=1.8"]
 
 [project.urls]
